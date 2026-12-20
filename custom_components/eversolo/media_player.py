@@ -6,6 +6,8 @@ import asyncio
 from collections.abc import Mapping
 from html import escape
 import json
+import time
+import unicodedata
 from typing import Any
 
 import aiohttp
@@ -124,6 +126,20 @@ APP_ICON_STYLES = {
 }
 
 
+# Albums and artists lists are large (thousands of entries) and change only
+# when the device rescans its storage, so they are cached between browses.
+LIBRARY_CACHE_TTL = 3600
+LIBRARY_LETTERS = (*"ABCDEFGHIJKLMNOPQRSTUVWXYZ", "#")
+
+
+def _library_letter(name: Any) -> str:
+    """Return the accent-free initial used to group albums and artists."""
+    for char in unicodedata.normalize("NFKD", str(name or "")).upper():
+        if char.isalnum():
+            return char if "A" <= char <= "Z" else "#"
+    return "#"
+
+
 async def async_setup_entry(
     _hass: HomeAssistant,
     entry: ConfigEntry[EversoloDataUpdateCoordinator],
@@ -151,6 +167,7 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         # Deezer covers by (artist, title), None when none was found.
         self._covers: dict[tuple[str, str], str | None] = {}
         self._cover_lookups: set[tuple[str, str]] = set()
+        self._library_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
     @property
     def supported_features(self) -> MediaPlayerEntityFeature:
@@ -614,6 +631,12 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
             tracks[0], context_id=playlist_id, track_index=0
         )
 
+    async def _async_play_album(self, album_id: str | int | None) -> None:
+        """Play a local-library album from the device's own queue."""
+        if album_id is None:
+            raise HomeAssistantError("The Eversolo album has no identifier")
+        await self.coordinator.client.async_play_album(album_id)
+
     async def async_media_play_pause(self) -> None:
         """Toggle play/pause."""
         await self.coordinator.client.async_toggle_play_pause()
@@ -657,7 +680,7 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
         media_content_type: str | None = None,
         media_content_id: str | None = None,
     ) -> BrowseMedia:
-        """Browse queue, favorites, and local playlists."""
+        """Browse the local library, queue, favorites, and local playlists."""
         del media_content_type
         try:
             request = self._decode_media_id(media_content_id)
@@ -681,6 +704,26 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
             if kind == "playlists":
                 return self._playlists_browser(
                     await self.coordinator.client.async_get_song_lists()
+                )
+            if kind in ("albums", "artists"):
+                return await self._library_index_browser(kind, request.get("letter"))
+            if kind == "artist":
+                return self._albums_browser(
+                    str(request.get("title") or "Artist"),
+                    {
+                        "kind": "artist",
+                        "id": request["id"],
+                        "title": request.get("title"),
+                    },
+                    await self.coordinator.client.async_get_artist_albums(
+                        request["id"]
+                    ),
+                    media_class=MediaClass.ARTIST,
+                )
+            if kind == "album":
+                return self._album_browser(
+                    request,
+                    await self.coordinator.client.async_get_album_musics(request["id"]),
                 )
             if kind == "playlist":
                 playlist_id = request["id"]
@@ -747,6 +790,16 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
                 )
             elif request.get("kind") == "playlist":
                 await self._async_play_playlist(request["id"])
+            elif request.get("kind") == "album":
+                await self._async_play_album(request["id"])
+            elif (
+                request.get("context_id") is not None
+                and int(request["item"].get("type", 0)) == 2
+            ):
+                # A track picked inside an album: the device queues the album.
+                await self.coordinator.client.async_play_album(
+                    int(request["context_id"]), request["item"].get("id")
+                )
             else:
                 await self.coordinator.client.async_play_library_item(
                     request["item"],
@@ -892,6 +945,14 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
             if not package_name:
                 return None, None
             return await self.coordinator.client.async_get_app_icon(package_name)
+        if media_image_id.startswith("album:"):
+            album_id = media_image_id.removeprefix("album:")
+            if not album_id.isdigit():
+                return None, None
+            client = self.coordinator.client
+            return await client.async_get_image(
+                await client.async_get_album_cover_url(album_id)
+            )
         if media_image_id.startswith("path:"):
             icon_path = media_image_id.removeprefix("path:")
             if not icon_path:
@@ -928,6 +989,8 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
                     can_expand=True,
                 )
                 for kind, title in (
+                    ("albums", "Albums"),
+                    ("artists", "Artists"),
                     ("apps", "Music apps & service favorites"),
                     ("favorites", "Favorites"),
                     ("playlists", "Playlists"),
@@ -935,6 +998,186 @@ class EversoloMediaPlayer(EversoloEntity, MediaPlayerEntity):
                 )
             ],
         )
+
+    async def _cached_library(self, kind: str) -> list[dict[str, Any]]:
+        """Return the albums or artists list, cached for LIBRARY_CACHE_TTL."""
+        cached = self._library_cache.get(kind)
+        if cached and time.monotonic() - cached[0] < LIBRARY_CACHE_TTL:
+            return cached[1]
+        client = self.coordinator.client
+        items = await (
+            client.async_get_albums()
+            if kind == "albums"
+            else client.async_get_artists()
+        )
+        self._library_cache[kind] = (time.monotonic(), items)
+        return items
+
+    async def _library_index_browser(
+        self, kind: str, letter: str | None
+    ) -> BrowseMedia:
+        """Return albums/artists grouped by initial, or one initial's entries."""
+        items = await self._cached_library(kind)
+        title = "Albums" if kind == "albums" else "Artists"
+        item_class = MediaClass.ALBUM if kind == "albums" else MediaClass.ARTIST
+        if letter is None:
+            counts: dict[str, int] = {}
+            for item in items:
+                initial = _library_letter(item.get("name"))
+                counts[initial] = counts.get(initial, 0) + 1
+            return BrowseMedia(
+                media_class=MediaClass.DIRECTORY,
+                media_content_id=self._encode_media_id({"kind": kind}),
+                media_content_type="eversolo",
+                title=title,
+                can_play=False,
+                can_expand=True,
+                children_media_class=MediaClass.DIRECTORY,
+                children=[
+                    BrowseMedia(
+                        media_class=MediaClass.DIRECTORY,
+                        media_content_id=self._encode_media_id(
+                            {"kind": kind, "letter": initial}
+                        ),
+                        media_content_type="eversolo",
+                        title=f"{initial} ({counts[initial]})",
+                        can_play=False,
+                        can_expand=True,
+                        children_media_class=item_class,
+                    )
+                    for initial in LIBRARY_LETTERS
+                    if initial in counts
+                ],
+            )
+        selected = [i for i in items if _library_letter(i.get("name")) == letter]
+        request = {"kind": kind, "letter": letter}
+        if kind == "albums":
+            return self._albums_browser(f"{title} – {letter}", request, selected)
+        return BrowseMedia(
+            media_class=MediaClass.DIRECTORY,
+            media_content_id=self._encode_media_id(request),
+            media_content_type="eversolo",
+            title=f"{title} – {letter}",
+            can_play=False,
+            can_expand=True,
+            children_media_class=MediaClass.ARTIST,
+            children=[
+                BrowseMedia(
+                    media_class=MediaClass.ARTIST,
+                    media_content_id=self._encode_media_id(
+                        {
+                            "kind": "artist",
+                            "id": artist["id"],
+                            "title": artist.get("name"),
+                        }
+                    ),
+                    media_content_type=MediaType.ARTIST,
+                    title=str(artist.get("name") or artist["id"]),
+                    can_play=False,
+                    can_expand=True,
+                    children_media_class=MediaClass.ALBUM,
+                )
+                for artist in selected
+                if artist.get("id") is not None
+            ],
+        )
+
+    def _albums_browser(
+        self,
+        title: str,
+        request: Mapping[str, Any],
+        albums: list[dict[str, Any]],
+        *,
+        media_class: MediaClass = MediaClass.DIRECTORY,
+    ) -> BrowseMedia:
+        """Return a list of playable, expandable albums with cover art."""
+        return BrowseMedia(
+            media_class=media_class,
+            media_content_id=self._encode_media_id(request),
+            media_content_type="eversolo",
+            title=title,
+            can_play=False,
+            can_expand=True,
+            children_media_class=MediaClass.ALBUM,
+            children=[
+                self._album_item(album)
+                for album in albums
+                if album.get("id") is not None
+            ],
+        )
+
+    def _album_item(self, album: Mapping[str, Any]) -> BrowseMedia:
+        """Build an album entry (expand for tracks, play for the first track)."""
+        name = str(album.get("name") or album["id"])
+        media_id = self._encode_media_id(
+            {"kind": "album", "id": album["id"], "title": name}
+        )
+        label = name
+        if album.get("artist"):
+            label = f"{name} — {album['artist']}"
+        if album.get("pubDate"):
+            label = f"{label} ({album['pubDate']})"
+        return BrowseMedia(
+            media_class=MediaClass.ALBUM,
+            media_content_id=media_id,
+            media_content_type=MediaType.ALBUM,
+            title=label,
+            can_play=True,
+            can_expand=True,
+            children_media_class=MediaClass.TRACK,
+            thumbnail=self.get_browse_image_url(
+                MediaType.ALBUM, media_id, f"album:{album['id']}"
+            ),
+        )
+
+    def _album_browser(
+        self, request: Mapping[str, Any], tracks: list[dict[str, Any]]
+    ) -> BrowseMedia:
+        """Return an album's tracks."""
+        album_id = request["id"]
+        title = str(
+            request.get("title") or (tracks[0].get("album") if tracks else album_id)
+        )
+        media_id = self._encode_media_id(
+            {"kind": "album", "id": album_id, "title": title}
+        )
+        return BrowseMedia(
+            media_class=MediaClass.ALBUM,
+            media_content_id=media_id,
+            media_content_type=MediaType.ALBUM,
+            title=title,
+            can_play=True,
+            can_expand=True,
+            children_media_class=MediaClass.TRACK,
+            thumbnail=self.get_browse_image_url(
+                MediaType.ALBUM, media_id, f"album:{album_id}"
+            ),
+            children=[
+                self._track_item(
+                    "library_track",
+                    self._album_track_ref(track),
+                    index,
+                    context_id=album_id,
+                )
+                for index, track in enumerate(tracks)
+            ],
+        )
+
+    @staticmethod
+    def _album_track_ref(track: Mapping[str, Any]) -> dict[str, Any]:
+        """Return the compact album-context reference playMusic needs.
+
+        type=2 makes playMusic take the album id as context and musicId as the
+        track; only the fields used for playback and display are kept so the
+        media identifiers stay small.
+        """
+        return {
+            "id": track.get("id"),
+            "type": 2,
+            "musicType": 1,
+            "title": track.get("title") or track.get("fileName"),
+            "artist": track.get("artist"),
+        }
 
     def _apps_browser(self, apps: list[dict[str, Any]]) -> BrowseMedia:
         """Return installed streaming applications and Eversolo favorites."""

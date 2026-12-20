@@ -2,16 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
+from pathlib import Path
+
+from homeassistant.components.frontend import add_extra_js_url
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT, Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.device_registry import format_mac
+from homeassistant.helpers.typing import ConfigType
 
 from .api import EversoloApiClient
-from .const import CONF_NET_MAC, LOGGER
+from .const import CONF_NET_MAC, DOMAIN, LOGGER
 from .coordinator import EversoloDataUpdateCoordinator
+from .cover_view import EversoloCoverView
+from .websocket import async_register_websocket_commands
 
 PLATFORMS: list[Platform] = [
     Platform.BUTTON,
@@ -22,6 +31,29 @@ PLATFORMS: list[Platform] = [
 ]
 
 type EversoloConfigEntry = ConfigEntry[EversoloDataUpdateCoordinator]
+
+
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
+
+CARD_URL = "/eversolo_static"
+CARD_FILE = "eversolo-library-card.js"
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> None | bool:
+    """Register the library card and its WebSocket API."""
+    del config
+    async_register_websocket_commands(hass)
+    hass.http.register_view(EversoloCoverView(hass))
+    frontend_dir = Path(__file__).parent / "frontend"
+    await hass.http.async_register_static_paths(
+        [StaticPathConfig(CARD_URL, str(frontend_dir), True)]
+    )
+    # A hash of the file in the URL makes browsers fetch a changed card.
+    content = await hass.async_add_executor_job((frontend_dir / CARD_FILE).read_bytes)
+    add_extra_js_url(
+        hass, f"{CARD_URL}/{CARD_FILE}?v={hashlib.sha256(content).hexdigest()[:12]}"
+    )
+    return True
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
