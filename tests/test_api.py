@@ -335,13 +335,19 @@ async def test_control_commands_use_structured_parameters(client) -> None:
     await client.async_seek_time(-10)
     await client.async_set_volume(140)
     await client.async_send_key("Key.MediaPlay")
-    await client.async_play_queue_item(4)
+    await client.async_play_queue_item(4, 6124, 1)
 
     calls = client._request_bytes.await_args_list
     assert calls[0].args[1] == {"isMute": 0}
     assert calls[1].args[1] == {"tag": "RCA/A", "index": 9}
     assert calls[2].args[1] == {"tag": "XLR/RCA", "index": 7}
     assert calls[4].args[1] == {"time": 0}
+    assert calls[-1].args[1] == {
+        "trackIndex": 4,
+        "musicType": 1,
+        "musicId": 6124,
+        "fileName": "",
+    }
 
 
 def test_artwork_urls_and_host_validation(client) -> None:

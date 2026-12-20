@@ -7,7 +7,10 @@
   ],
   "config_flow": true,
   "dependencies": [
-    "ssdp"
+    "frontend",
+    "http",
+    "ssdp",
+    "websocket_api"
   ],
   "documentation": "https://github.com/TheFab21/Eversolo",
   "integration_type": "device",

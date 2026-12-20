@@ -36,6 +36,18 @@ def _flag(value: bool) -> str:
     return "true" if value else "false"
 
 
+# Page size used to walk the albums/artists collections (2,500+ albums seen).
+LIBRARY_PAGE_SIZE = 500
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    """Return an int from firmware values that may be missing or strings."""
+    try:
+        return int(value)
+    except TypeError, ValueError:
+        return default
+
+
 APP_FRIENDLY_NAMES = {
     "com.amazon.mp3": "Amazon Music",
     "com.apple.android.music": "Apple Music",
@@ -735,13 +747,75 @@ class EversoloApiClient:
             "No device information endpoint succeeded"
         )
 
-    async def async_get_play_queue(self) -> list[dict[str, Any]]:
+    async def async_get_play_queue(self, count: int = 300) -> list[dict[str, Any]]:
         """Return the current play queue."""
-        return await self._request_library_items("getPlayQueue")
+        return await self._request_library_items(
+            "getPlayQueue", {"start": 0, "count": count}
+        )
 
-    async def async_play_queue_item(self, index: int) -> None:
-        """Play a queue item by index."""
-        await self._request_library_bytes("playQueueMusic", {"index": index})
+    async def async_play_queue_item(
+        self,
+        index: int,
+        music_id: int | None = None,
+        music_type: int | None = None,
+    ) -> None:
+        """Play the queue entry at an index.
+
+        playQueueMusic needs the entry's id and type besides its index, as the
+        Eversolo Control app sends them (fileName empty: the current queue).
+        """
+        if music_id is None or music_type is None:
+            entries = self._extract_items(
+                await self._request_library(
+                    self._request_json_value,
+                    "getPlayQueue",
+                    {"start": index, "count": 1},
+                )
+            )
+            if not entries:
+                raise EversoloApiClientError(f"No queue entry at {index}")
+            music_id = _as_int(entries[0].get("id"), -1)
+            music_type = _as_int(entries[0].get("type"), 1)
+        await self._request_library_bytes(
+            "playQueueMusic",
+            {
+                "trackIndex": index,
+                "musicType": music_type,
+                "musicId": music_id,
+                "fileName": "",
+            },
+        )
+
+    async def async_add_to_play_queue(
+        self, item_id: int, *, album: bool, position: str
+    ) -> None:
+        """Put a library track or album in the device queue.
+
+        position: "now" plays it at once, "next" after the current track,
+        "end" at the end of the queue. Same request as the Eversolo Control
+        app's menu (addLocalSongsToPlayQueue; type 0 track, 1 album).
+        """
+        await self._request_library_bytes(
+            "addLocalSongsToPlayQueue",
+            {
+                "id": item_id,
+                "sort": -1,
+                "artistId": -1,
+                "type": 1 if album else 0,
+                "playType": {"next": 1, "end": 2, "now": 3}[position],
+                "albumType": -1,
+                "albumTypeId": -1,
+                "playlistId": -1,
+            },
+        )
+
+    async def async_remove_from_play_queue(self, music_id: int) -> None:
+        """Take one track out of the device queue."""
+        await self._request_library_bytes("removePlayQueue", {"id": music_id})
+
+    async def async_clear_play_queue(self) -> None:
+        """Empty the device queue."""
+        await self._request_library_bytes("removeAllPlayQueue")
 
     async def async_get_favorites(
         self, count: int = FAVORITES_COUNT
@@ -775,6 +849,70 @@ class EversoloApiClient:
             "searchMusicV2",
             {"key": query, "start": 0, "count": 100},
         )
+
+    async def async_get_albums(self) -> list[dict[str, Any]]:
+        """Return every album of the local music library."""
+        return await self._request_all_library_items(
+            "getAlbums", {"start": 0, "count": LIBRARY_PAGE_SIZE}
+        )
+
+    async def async_get_artists(self) -> list[dict[str, Any]]:
+        """Return every artist of the local music library."""
+        return await self._request_all_library_items(
+            "getArtists", {"start": 0, "count": LIBRARY_PAGE_SIZE}
+        )
+
+    async def async_get_album_musics(self, album_id: str | int) -> list[dict[str, Any]]:
+        """Return the tracks of a local-library album, in disc/track order."""
+        tracks = await self._request_all_library_items(
+            "getAlbumMusics", {"id": album_id}
+        )
+        return sorted(
+            tracks,
+            key=lambda track: (
+                _as_int(track.get("diskNumber")),
+                _as_int(track.get("number")),
+            ),
+        )
+
+    async def async_get_artist_albums(
+        self, artist_id: str | int
+    ) -> list[dict[str, Any]]:
+        """Return the albums of a local-library artist."""
+        return await self._request_all_library_items(
+            "getArtistAlbums", {"id": artist_id}
+        )
+
+    async def _request_all_library_items(
+        self,
+        endpoint: str,
+        params: Mapping[str, Any] | None = None,
+        page_size: int = LIBRARY_PAGE_SIZE,
+    ) -> list[dict[str, Any]]:
+        """Return a paginated (start/count/total) library collection in full.
+
+        The first request carries only ``params`` because some endpoints
+        (getAlbumMusics, getArtistAlbums) answer with their own default page;
+        later pages add explicit start/count values.
+        """
+        first = await self._request_library(self._request_json_value, endpoint, params)
+        items = self._extract_items(first)
+        total = (
+            _as_int(first.get("total"), len(items))
+            if isinstance(first, Mapping)
+            else len(items)
+        )
+        while len(items) < total:
+            page = await self._request_library(
+                self._request_json_value,
+                endpoint,
+                {**(params or {}), "start": len(items), "count": page_size},
+            )
+            chunk = self._extract_items(page)
+            if not chunk:
+                break
+            items.extend(chunk)
+        return items
 
     async def async_get_streaming_apps(self) -> list[dict[str, Any]]:
         """Return installed music applications across firmware generations."""
@@ -889,23 +1027,66 @@ class EversoloApiClient:
         if music_id is None:
             raise EversoloApiClientResponseError("Library item has no music identifier")
         item_type = int(item.get("musicType", item.get("type", 1)))
-        await self._request_library_bytes(
-            "playMusic",
-            {
+        if context_id is None:
+            # A lone track: DMP-A8 firmware v1.6.15 silently ignores playMusic
+            # when musicId/musicType/trackIndex accompany type=1, while the bare
+            # form below starts the track.
+            params: dict[str, Any] = {"type": 1, "id": music_id}
+        else:
+            params = {
                 "type": int(item.get("type", item_type)),
-                "id": context_id if context_id is not None else music_id,
+                "id": context_id,
                 "musicId": music_id,
                 "musicType": item_type,
                 "trackIndex": track_index,
                 "sort": 0,
-            },
-        )
+            }
+        await self._request_library_bytes("playMusic", params)
 
     def create_image_url_by_song_id(self, song_id: str | int) -> str:
         """Create a local album-art URL for an internal-library track."""
         return str(
             self._url("/ZidooMusicControl/v2/getImage").with_query(
                 {"id": song_id, "target": 16}
+            )
+        )
+
+    async def async_play_album(
+        self, album_id: str | int, music_id: str | int | None = None
+    ) -> None:
+        """Load a whole album into the device's play queue and start it.
+
+        playAlbumMusic fills the DMP-A8 queue in track order (firmware v1.6.15);
+        musicId picks the track to start from.
+        """
+        params: dict[str, Any] = {"id": album_id}
+        if music_id is not None:
+            params["musicId"] = music_id
+        await self._request_library_bytes("playAlbumMusic", params)
+
+    async def async_get_album_cover_url(self, album_id: str | int) -> str:
+        """Return the cover URL of an album.
+
+        getImage with an album id answers with a generic disc on DMP-A8
+        firmware v1.6.15, while a track id gives the real artwork: use the
+        album's first track.
+        """
+        tracks = await self._request_library_items(
+            "getAlbumMusics", {"id": album_id, "start": 0, "count": 1}
+        )
+        track_id = next(
+            (track.get("id") for track in tracks if track.get("id") is not None),
+            None,
+        )
+        if track_id is None:
+            return self.create_image_url_by_album_id(album_id)
+        return self.create_image_url_by_song_id(track_id)
+
+    def create_image_url_by_album_id(self, album_id: str | int) -> str:
+        """Create a local cover-art URL for an internal-library album."""
+        return str(
+            self._url("/ZidooMusicControl/v2/getImage").with_query(
+                {"id": album_id, "musicType": 2, "type": 4, "target": 16}
             )
         )
 
